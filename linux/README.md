@@ -51,13 +51,24 @@ LARP_FRAME_GENERATION=off bash linux/run.sh "/path/to/title" -- --console series
 
 ## Optional predictive startup
 
-Use `bash linux/run.sh --predictive-startup "/path/to/title"` on a play launch after a normal session. The switch enables lazy compilation, drawn replay, automatic preload pressure checks and cutscene preloads. It replaces the sibling ranking with a forecast when usable history and memory headroom exist. Regular launches and shader preparation are unchanged. Windows users can set the control environment variables below with `LARP_FORECAST_PIPELINES=1` for the same policy.
+Use `bash linux/run.sh --predictive-startup "/path/to/title"` on a play launch after a normal session. The switch enables lazy compilation, drawn replay, automatic preload pressure checks and cutscene preloads. It replaces the sibling ranking with a forecast when usable history and memory headroom exist. Regular launches and shader preparation are unchanged. The switch sets the six variables below for this launch. If you explicitly set `LARP_PRELOAD_NO_DEPTH`, unset it or use the literal value `auto` before using the switch. The wrapper rejects other nonempty values.
+
+On Windows, set the same variables in a fresh PowerShell session, then launch the runtime from that session. Close the shell afterwards to discard the settings.
+
+```powershell
+$env:LARP_LAZY_PIPELINES = "1"
+$env:LARP_LAZY_DRAWN_REPLAY = "1"
+$env:LARP_PRELOAD_NO_DEPTH = "auto"
+$env:LARP_CUT_PSO_PRELOAD = "1"
+$env:LARP_WARM_SIBLINGS = "1"
+$env:LARP_FORECAST_PIPELINES = "1"
+```
 
 The predictor keeps previous draws and quad variants, ranks up to 128 additional graphics pipelines from the local creation catalog, and reserves up to 64 of those positions for mesh-only depth passes. For a mesh shared by several active states, the forecast chooses one state by past usage. It ranks candidates by shader size and past draws of programs with similar reuse. It can also select up to 256 pipelines for passes without color targets. This requires at least eight prior draws of distinct mesh and pixel pairs in the same graphics state and coverage of at least one eighth of that state’s pairs. It favors pairs seen in multiple states whose mesh also has another pixel shader. These extra preloads can increase startup time and memory use.
 
 An extra pass reads shader sizes from the existing catalog. A missing or malformed index disables both shadow and depth family selection. A depth family candidate needs both shader records. All speculative picks share a queue, and memory pressure can prevent them from running. A brand-new cache cannot predict unknown pipeline descriptions. First-use hitches remain possible.
 
-During gameplay the progress thread can enqueue one registered graphics pipeline per idle tick, with at most 128 outstanding live predictions. First requests release slots. A new scene can trigger a prediction for related shader sets. No prediction adds an entry to draw history. Search the log for `graphics forecast` and `live graphics forecast`. The live counts describe issued predictions, first requests that were ready or late, and unused jobs. They do not measure time saved.
+During gameplay the progress thread can enqueue one registered graphics pipeline per idle tick, with at most 128 outstanding live predictions. A first request frees its slot. If the observation queue overflows or workers skip predictions under memory pressure, the progress thread checks outstanding keys for requests and returned work. It reports slots recovered this way as `reclaimed` without assuming readiness. Compilation alone leaves an unused pipeline resident and its slot occupied. If all 128 remain unused, live prediction pauses until one is requested, potentially for the rest of the session. Demand compilation continues. A new scene can trigger a prediction for related shader sets. No prediction adds an entry to draw history. Search the log for `graphics forecast` and `live graphics forecast`. The live counts describe issued predictions, first requests that were ready or late, and unused jobs. They do not measure time saved.
 
 ### Comparing with sibling warming
 

@@ -374,6 +374,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// A live prediction has had its single speculative turn. Once released
+    /// it can lose its budget slot, so only demand may queue it again.
+    live_issued: AtomicBool,
     /// A world wait expired. Further requests share the frame budget and
     /// leave this compile with the workers.
     slow: AtomicBool,
@@ -428,6 +431,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            live_issued: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -451,6 +455,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            live_issued: AtomicBool::new(false),
             slow: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -458,6 +463,12 @@ impl Pending {
             evidence: DropEvidence::default(),
             base: Some(base.clone()),
         }
+    }
+
+    // Recheck under QUEUE even if a duplicate creation passed admit_preload
+    // before the worker released this prediction. No effect on REQUESTED.
+    fn skip_preload(&self) -> bool {
+        self.warmed.load(Ordering::Relaxed) || self.live_issued.load(Ordering::Relaxed)
     }
 
     fn preload_tier(&self) -> u8 {
@@ -549,9 +560,8 @@ impl Pending {
         // Lazy mode has no obligation to populate a blob for a prediction
         // refused under pressure. A concurrent draw still wins under QUEUE.
         if !keep_preload && self.preload_tier() == TIER_PREDICTED && lazy_pipelines()
-            && self.release_unasked(false)
+            && self.refuse_prediction(&PREDICTIONS_SKIPPED)
         {
-            PREDICTIONS_SKIPPED.fetch_add(1, Ordering::Relaxed);
             notify_done();
             return;
         }
@@ -721,6 +731,14 @@ impl Pending {
     /// meanwhile; returns `true` when released.
     fn release_if_unasked(&self) -> bool {
         self.release_unasked(true)
+    }
+
+    fn refuse_prediction(&self, skipped: &AtomicU64) -> bool {
+        if !self.release_unasked(false) {
+            return false;
+        }
+        skipped.fetch_add(1, Ordering::Release);
+        true
     }
 
     fn release_unasked(&self, warmed: bool) -> bool {
@@ -1669,7 +1687,7 @@ fn queue(p: &Arc<Pending>) -> bool {
 // Both creation and replay come through here, including each quad separately.
 // A draw always calls start(REQUESTED) independently, even during this check.
 fn admit_preload(p: &Pending, startup: bool, defer: impl FnOnce(u128) -> bool) -> bool {
-    if p.warmed.load(Ordering::Relaxed) || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
+    if p.skip_preload() || p.shaders.is_empty() || super::skipped_shader(&p.shaders).is_some() {
         return false;
     }
     !(startup && p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -2837,7 +2855,7 @@ impl Queue {
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         // A worker can release the PSO between queue()'s fast check and this lock.
-        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
+        if prev >= priority || (priority == QUEUED && p.skip_preload()) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -2984,7 +3002,7 @@ fn set_worker_phase(flag: &AtomicBool, active: bool) {
 fn claim_without_workers(p: &Pending, priority: u8) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
-        || (priority == QUEUED && p.warmed.load(Ordering::Relaxed))
+        || (priority == QUEUED && p.skip_preload())
     {
         return false;
     }
@@ -4580,6 +4598,26 @@ mod tests {
         let warmed = mesh();
         warmed.warmed.store(true, Ordering::Relaxed);
         assert!(!online::admit(&mut queue, &warmed));
+    }
+
+    #[test]
+    fn refused_live_prediction_cannot_requeue_behind_the_budget() {
+        let p = Arc::new(Pending::new(
+            vec![test_shader("mesh", "0123456789abcdef")],
+            Some(Arc::new(GraphicsState::default())),
+        ));
+        let mut queue = Queue::new();
+        assert!(online::admit(&mut queue, &p));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        assert!(p.release_unasked(false));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+        // Duplicate creation may already have passed the fast path before release.
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert!(!claim_without_workers(&p, QUEUED));
+        p.asked.store(1, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        assert!(!p.release_unasked(false));
     }
 
     #[test]

@@ -43,6 +43,8 @@ done
 
 if ((predictive)); then
     [[ $mode == play ]] || die '--predictive-startup applies only to play.'
+    [[ -z ${LARP_PRELOAD_NO_DEPTH:-} || $LARP_PRELOAD_NO_DEPTH == auto ]] ||
+        die '--predictive-startup requires LARP_PRELOAD_NO_DEPTH=auto. Unset it or omit the switch.'
     # make::predictions requires Auto even on Wine. Lazy admission still
     # excludes unpredicted shadow casters and keeps compute/bake/cull.
     export LARP_LAZY_PIPELINES=1 LARP_LAZY_DRAWN_REPLAY=1 LARP_PRELOAD_NO_DEPTH=auto

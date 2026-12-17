@@ -93,7 +93,11 @@ bash "$setup" --install-compiler
     unset LARP_LAZY_DRAWN_REPLAY LARP_LAZY_PIPELINES LARP_PRELOAD_NO_DEPTH LARP_FORECAST_PIPELINES LARP_WARM_SIBLINGS LARP_CUT_PSO_PRELOAD
     export RECORD="$scratch/predictive"
     export LARP_LINUX_DATA="$scratch/pdata" LARP_LINUX_CACHE="$scratch/pcache" WINEPREFIX="$scratch/pprefix"
-    LARP_PRELOAD_NO_DEPTH=drawn bash "$run" --predictive-startup "$game"
+    LARP_PRELOAD_NO_DEPTH=drawn reject 'requires LARP_PRELOAD_NO_DEPTH=auto' bash "$run" --predictive-startup "$game"
+    [[ ! -e $RECORD.startup ]]
+    bash "$run" --predictive-startup "$game"
+    [[ $(cat "$RECORD.startup") == '1:1:auto:1:1:1' ]]
+    LARP_PRELOAD_NO_DEPTH=auto bash "$run" --predictive-startup "$game"
     [[ $(cat "$RECORD.startup") == '1:1:auto:1:1:1' ]]
     bash "$run" "$game"
     [[ $(cat "$RECORD.startup") == ':::::' ]]

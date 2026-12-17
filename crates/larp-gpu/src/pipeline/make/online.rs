@@ -20,10 +20,14 @@ struct Live {
     state: Mutex<State>,
 }
 
+type Registry = Mutex<Option<HashMap<String, Arc<Pending>>>>;
+
 struct State {
     rx: Receiver<Observation>,
     model: Model,
     outstanding: HashSet<String>,
+    reconciled: (u64, u64),
+    reclaimed: usize,
     last_frame: u64,
     issued: usize,
     ready: usize,
@@ -97,6 +101,8 @@ pub(super) fn select(
             rx,
             model,
             outstanding: HashSet::new(),
+            reconciled: (0, 0),
+            reclaimed: 0,
             last_frame: crate::frame::current(),
             issued: 0,
             ready: 0,
@@ -118,14 +124,20 @@ pub(super) fn started() {
 }
 
 // Called once per requested key. The draw thread never ranks candidates
-// or waits for the progress thread. A dropped event cannot free a slot.
+// or waits for the progress thread. Report lost observations for reconciliation.
 pub(super) fn observe(p: &Pending, ready: bool) {
     let Some(live) = LIVE.get() else { return };
-    if p.base.is_none()
-        && let Ok(key) = p.key.as_bytes().try_into()
-        && live.tx.try_send((key, ready)).is_err()
-    {
-        live.dropped.fetch_add(1, Ordering::Relaxed);
+    live.observe(p, ready);
+}
+
+impl Live {
+    fn observe(&self, p: &Pending, ready: bool) {
+        if p.base.is_none()
+            && let Ok(key) = p.key.as_bytes().try_into()
+            && self.tx.try_send((key, ready)).is_err()
+        {
+            self.dropped.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -153,12 +165,16 @@ pub(super) fn promote(p: &Pending) -> bool {
 }
 
 pub(super) fn admit(queue: &mut Queue, p: &Arc<Pending>) -> bool {
-    p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+    let admitted = p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
         && p.asked.load(Ordering::Relaxed) == u64::MAX
-        && !p.warmed.load(Ordering::Relaxed)
+        && !p.skip_preload()
         && p.made.get().is_none()
         && promote(p)
-        && queue.push(p, QUEUED) == Some(true)
+        && queue.push(p, QUEUED) == Some(true);
+    if admitted {
+        p.live_issued.store(true, Ordering::Relaxed);
+    }
+    admitted
 }
 
 fn submit(key: &str) -> Submission {
@@ -211,14 +227,43 @@ impl State {
         }
     }
 
-    fn advance(&mut self) {
+    // A first use can lose its one notification, and a worker can return a
+    // prediction to NOT_QUEUED under pressure. Check at most SIBLING_LIMIT
+    // keys only on these signals. Retry on contention without blocking draws.
+    fn reconcile(&mut self, signals: (u64, u64), registry: &Registry) {
+        if signals == self.reconciled {
+            return;
+        }
+        let Ok(shared) = registry.try_lock() else {
+            return;
+        };
+        let Some(map) = shared.as_ref() else { return };
+        let before = self.outstanding.len();
+        self.outstanding.retain(|key| {
+            map.get(key).is_none_or(|p| {
+                p.asked.load(Ordering::Relaxed) == u64::MAX
+                    && p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+            })
+        });
+        // Do not guess readiness or synthesize a draw for a missing event.
+        self.reclaimed += before - self.outstanding.len();
+        self.reconciled = signals;
+    }
+
+    fn advance(
+        &mut self,
+        frame: u64,
+        signals: (u64, u64),
+        registry: &Registry,
+        available: impl FnOnce() -> bool,
+        submit: impl FnMut(&str) -> Submission,
+    ) {
         self.collect();
-        let frame = crate::frame::current();
+        self.reconcile(signals, registry);
         if std::mem::replace(&mut self.last_frame, frame) == frame
             || self.outstanding.len() >= SIBLING_LIMIT
             || !self.model.has_candidates()
-            || !idle()
-            || !prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures())
+            || !available()
         {
             return;
         }
@@ -234,15 +279,25 @@ pub(super) fn tick() {
     let Ok(mut state) = live.state.try_lock() else {
         return;
     };
-    let before = (state.issued, state.ready, state.late);
-    state.advance();
-    if before != (state.issued, state.ready, state.late) {
+    let before = (state.issued, state.ready, state.late, state.reclaimed);
+    // Pair with the release increments after recording first use or release.
+    let dropped = live.dropped.load(Ordering::Acquire);
+    let skipped = PREDICTIONS_SKIPPED.load(Ordering::Acquire);
+    state.advance(
+        crate::frame::current(),
+        (dropped, skipped),
+        &SHARED,
+        || idle() && prediction_room(avail_memory_headroom(), crate::cardmem::fresh_figures()),
+        submit,
+    );
+    if before != (state.issued, state.ready, state.late, state.reclaimed) {
         tracing::info!(
             issued = state.issued,
             ready = state.ready,
             late = state.late,
             outstanding = state.outstanding.len(),
-            dropped = live.dropped.load(Ordering::Relaxed),
+            dropped,
+            reclaimed = state.reclaimed,
             "pipelines: live graphics forecast"
         );
     }
@@ -301,6 +356,130 @@ mod tests {
         }
     }
 
+    // Four pairs establish a transition. A draw in a fifth family leaves
+    // an eligible candidate in the model even while the live budget is full.
+    fn saturated() -> (SyncSender<Observation>, State) {
+        let stages = (0..5)
+            .map(|i| [("mesh", i.to_string())])
+            .collect::<Vec<_>>();
+        let records = stages
+            .iter()
+            .enumerate()
+            .flat_map(|(i, stages)| {
+                [1, 2].map(move |state| forecast::Record {
+                    key: format!("{i}{state}"),
+                    state,
+                    stages,
+                })
+            })
+            .collect::<Vec<_>>();
+        let prior = records[..8].iter().map(|r| r.key.clone()).collect();
+        let mut model = Model::new(&records, &prior, &HashSet::new());
+        model.observe("41", true);
+        assert!(model.has_candidates());
+        let (tx, rx) = sync_channel(1);
+        let outstanding = (0..SIBLING_LIMIT).map(|i| format!("{i:032x}")).collect();
+        (
+            tx,
+            State {
+                model,
+                rx,
+                outstanding,
+                last_frame: 0,
+                reconciled: (0, 0),
+                issued: SIBLING_LIMIT,
+                ready: 0,
+                late: 0,
+                reclaimed: 0,
+            },
+        )
+    }
+
+    #[test]
+    fn full_budget_stops_submission_until_first_use_and_rechecks_idle() {
+        let (tx, mut state) = saturated();
+        let registry = Mutex::new(None);
+        let unexpected = |_: &str| panic!("submitted without a free slot, frame, or idle worker");
+        state.advance(1, (0, 0), &registry, || true, unexpected);
+        tx.try_send(([b'0'; 32], true)).unwrap();
+        state.advance(1, (0, 0), &registry, || true, unexpected);
+        assert_eq!(state.ready, 1);
+        state.advance(2, (0, 0), &registry, || false, unexpected);
+        state.advance(3, (0, 0), &registry, || true, |_| Submission::Busy);
+        state.advance(
+            4,
+            (0, 0),
+            &registry,
+            || true,
+            |key| {
+                assert_eq!(key, "42");
+                Submission::Queued
+            },
+        );
+        assert_eq!(state.issued, SIBLING_LIMIT + 1);
+        assert_eq!(state.outstanding.len(), SIBLING_LIMIT);
+        assert!(state.outstanding.contains("42"));
+    }
+
+    #[test]
+    fn lost_first_use_recovers_after_contention_without_counting_a_hit() {
+        let (tx, state) = saturated();
+        let live = Live {
+            tx,
+            state: Mutex::new(state),
+            dropped: AtomicU64::new(0),
+        };
+        let mut requested = Pending::new(Vec::new(), None);
+        requested.key = "0".repeat(32);
+        requested.queue_state.store(MAKING, Ordering::Relaxed);
+        requested.asked.store(1, Ordering::Relaxed);
+        live.tx.try_send(([b'x'; 32], false)).unwrap();
+        live.observe(&requested, true);
+        let dropped = live.dropped.load(Ordering::Acquire);
+        assert_eq!(dropped, 1);
+        let mut state = live.state.lock().unwrap();
+        let registry = Mutex::new(Some(HashMap::from([(
+            requested.key.clone(),
+            Arc::new(requested),
+        )])));
+        let guard = registry.lock().unwrap();
+        state.advance(1, (dropped, 0), &registry, || true, |_| panic!("full"));
+        drop(guard);
+        state.advance(2, (dropped, 0), &registry, || true, |_| Submission::Queued);
+        assert_eq!((state.reclaimed, state.ready, state.late), (1, 0, 0));
+        assert!(state.outstanding.contains("42"));
+        assert_eq!(state.outstanding.len(), SIBLING_LIMIT);
+        live.tx.try_send(([b'0'; 32], false)).unwrap();
+        state.advance(3, (1, 0), &registry, || true, |_| panic!("duplicate"));
+        assert_eq!((state.reclaimed, state.ready, state.late), (1, 0, 0));
+    }
+
+    #[test]
+    fn worker_release_frees_a_slot_but_completed_unused_work_stays_charged() {
+        let (_tx, mut state) = saturated();
+        let kept = Arc::new(Pending::new(Vec::new(), None));
+        kept.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(kept.made.set(None).is_ok());
+        let released = Arc::new(Pending::new(Vec::new(), None));
+        released.queue_state.store(MAKING, Ordering::Relaxed);
+        let skipped = AtomicU64::new(0);
+        assert!(released.refuse_prediction(&skipped));
+        let registry = Mutex::new(Some(HashMap::from([
+            ("0".repeat(32), kept),
+            (format!("{:032x}", 1), released),
+        ])));
+        state.advance(
+            1,
+            (0, skipped.load(Ordering::Acquire)),
+            &registry,
+            || false,
+            |_| panic!("not idle"),
+        );
+        assert!(state.outstanding.contains(&"0".repeat(32)));
+        assert_eq!(state.outstanding.len(), SIBLING_LIMIT - 1);
+        assert_eq!(state.reclaimed, 1);
+    }
+
     #[test]
     fn only_the_matching_first_request_returns_a_slot() {
         let (tx, rx) = sync_channel(4);
@@ -308,6 +487,8 @@ mod tests {
             rx,
             model: Model::new(&[], &HashSet::new(), &HashSet::new()),
             outstanding: ["a".repeat(32), "b".repeat(32)].into(),
+            reconciled: (0, 0),
+            reclaimed: 0,
             last_frame: 0,
             issued: 2,
             ready: 0,
